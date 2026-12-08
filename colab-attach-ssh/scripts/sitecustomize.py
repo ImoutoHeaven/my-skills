@@ -1,27 +1,56 @@
-"""Suppress the WebSocket Origin header for every colab CLI process.
+"""Suppress the default Origin on SSH upgrades from older Colab CLIs.
 
-The Colab runtime proxy rejects a WebSocket upgrade that carries an `Origin`
-header with `403 {"message":"Forbidden"}`. The same upgrade without `Origin`
-returns `101` and speaks SSH. websocket-client adds an `Origin` by default and
-`colab ssh` never disables it.
-
-site.py imports `sitecustomize` in every interpreter that has this directory on
-PYTHONPATH, which covers the `colab ssh --proxy-mode` child process that
-`colab ssh` spawns as its ProxyCommand:
-
-    PYTHONPATH=/path/to/colab-attach-ssh/scripts \\
-      python -m colab_cli.cli ssh -s NAME --identity /path/to/key -- 'hostname'
+Python loads this hook from PYTHONPATH in the CLI and in the interpreter
+OpenSSH starts for its `colab ssh --proxy-mode` ProxyCommand.
 """
 
+from urllib.parse import parse_qs, urlsplit
+
+
+def _is_colab_ssh_upgrade(url, headers):
+    # The CLI sends its SSH public key in a list of header lines.
+    if not isinstance(headers, list):
+        return False
+    values = {}
+    for line in headers:
+        if isinstance(line, str):
+            name, separator, value = line.partition(":")
+            if separator:
+                values[name.strip().lower()] = value.strip()
+    if "origin" in values or not values.get("x-colab-ssh-pubkey"):
+        return False
+
+    try:
+        target = urlsplit(url)
+    except ValueError:
+        return False
+    if (
+        target.scheme not in ("ws", "wss")
+        or not target.hostname
+        or target.path != "/colab/ssh"
+    ):
+        return False
+    tokens = parse_qs(target.query, keep_blank_values=True).get(
+        "colab-runtime-proxy-token", []
+    )
+    return len(tokens) == 1 and bool(tokens[0])
+
+
 try:
-    import websocket
+    from websocket import _core
 
-    _orig_connect = websocket.WebSocket.connect
+    _original_handshake = _core.handshake
 
-    def _connect(self, url, **options):
-        options["suppress_origin"] = True
-        return _orig_connect(self, url, **options)
+    def _handshake(sock, url, *address, **options):
+        if (
+            "suppress_origin" not in options
+            and "origin" not in options
+            and _is_colab_ssh_upgrade(url, options.get("header"))
+        ):
+            options["suppress_origin"] = True
+        return _original_handshake(sock, url, *address, **options)
 
-    websocket.WebSocket.connect = _connect
+    # connect() reuses its options on redirects, so check each upgrade here.
+    _core.handshake = _handshake
 except Exception:  # Never break interpreter startup.
     pass

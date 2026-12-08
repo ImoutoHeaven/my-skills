@@ -27,25 +27,28 @@ This workflow uses an authenticated `google-colab-cli`, Python, OpenSSH (`ssh` a
 
 ## Suppress the Origin header on SSH upgrades
 
-The runtime proxy answers a WebSocket upgrade to `/colab/ssh` that carries an `Origin` header with `403 {"message":"Forbidden"}`. The same upgrade without `Origin` returns `101 Switching Protocols` and the runtime's own `SSH-2.0-OpenSSH_...` banner. `websocket-client`, which `colab ssh` uses, adds an `Origin` by default and the CLI never disables it, so the CLI's `Forbidden (HTTP 403)` message misattributes the failure to the runtime-proxy token.
+Older versions of `google-colab-cli` let `websocket-client` add an Origin header to the SSH WebSocket upgrade. The Colab runtime proxy can reject that upgrade with HTTP 403. Current CLI versions already pass `suppress_origin=True`. Try the installed CLI first and use the compatibility hook below if it still sends Origin.
 
-`colab ssh` spawns `colab ssh --proxy-mode` as its ProxyCommand in a child interpreter, so the patch has to reach every `colab_cli` process. `scripts/sitecustomize.py` sets `suppress_origin` on the WebSocket connection, and `site.py` imports it in each interpreter that has this skill's `scripts` directory on `PYTHONPATH`:
+On POSIX, use the absolute path to this skill's `scripts` directory. The command's `PYTHONPATH` reaches OpenSSH and the `python -m colab_cli.cli ssh --proxy-mode` ProxyCommand it launches. The hook suppresses the default Origin only for WebSocket upgrades to `/colab/ssh` with a runtime-proxy token query parameter and an `X-Colab-Ssh-Pubkey` header. It preserves explicit Origin options and headers.
 
 ```bash
-PYTHONPATH=/path/to/colab-attach-ssh/scripts python -m colab_cli.cli ssh -s colab-attached --identity /path/to/key -- 'hostname; pwd'
+PYTHONPATH="/path/to/colab-attach-ssh/scripts${PYTHONPATH:+:$PYTHONPATH}" \
+  colab ssh -s colab-attached --identity "$HOME/.ssh/colab-recovery" -- 'hostname; pwd'
 ```
 
-Check the endpoint independently before blaming keys, tokens or SSH enablement:
+For an interactive shell, use the same prefix and omit `-- 'hostname; pwd'`. On Windows, set `PYTHONPATH` in the launching shell using an absolute path and a semicolon between entries.
+
+To check whether Origin caused a 403, compare two upgrades on the verified runtime with the same current token and public key. First omit Origin.
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' --max-time 10 \
+curl --http1.1 -s -o /dev/null -w '%{http_code}\n' --max-time 10 \
   -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
   -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
   -H "X-Colab-Ssh-Pubkey: $(cut -d' ' -f1,2 /path/to/key.pub)" \
   "https://HOST/colab/ssh?colab-runtime-proxy-token=TOKEN"
 ```
 
-`101` means endpoint, token and key are all accepted; `400` with `missing pubkey` is a header problem; `404` means the runtime exposes no SSH endpoint. Add one `Origin` header to the same command and it returns `403`, which separates a header fault from a permission one.
+Repeat with `-H 'Origin: https://HOST'`, using the same host as in the URL. A `101` without Origin and `403` with it identifies the Origin rejection for that request. If both requests return `403`, verify the active assignment, token freshness, and account permissions. A `400` response mentioning a missing public key points to the key header. A `404` calls for checking the endpoint and whether the runtime supports SSH.
 
 ## Connect and operate
 
@@ -55,7 +58,7 @@ In an interactive terminal or a persistent PTY-capable tool, use the verified al
 colab ssh -s colab-attached --identity "$HOME/.ssh/colab-recovery"
 ```
 
-Replace the example alias and identity with the actual values; do not print or copy private-key contents. Run this through the Origin fix above or an equivalent wrapper, otherwise the handshake ends in the 403 described there. The command remains running while the SSH shell is open. Wait for its prompt, issue remote commands in that **same** PTY/session, and read their output before sending another command. Close the shell with `exit` when finished; that does not intentionally stop the runtime. If the local tool represents a PTY as a task, send input and the Enter key to that same task rather than starting a new local shell for each remote command.
+Replace the example alias and identity with the actual values; do not print or copy private-key contents. If the installed CLI needs the Origin workaround, add the command-scoped PYTHONPATH shown above. The command remains running while the SSH shell is open. Wait for its prompt, issue remote commands in that **same** PTY/session, and read their output before sending another command. Close the shell with `exit` when finished; that does not intentionally stop the runtime. If the local tool represents a PTY as a task, send input and the Enter key to that same task rather than starting a new local shell for each remote command.
 
 SSH uses the Colab runtime-proxy connection; the endpoint identifier is not a public SSH hostname. A notebook's long-running foreground cell may keep its Python kernel busy, while SSH remains a separate channel. Preserve such cells and long-running work; use the application's own restart controls when available.
 
@@ -83,7 +86,7 @@ scp -o 'ProxyCommand=colab ssh --proxy-mode -s colab-attached --identity /path/t
     'root@colab-runtime:/content/remote-file' '/path/to/local-copy'
 ```
 
-`root@colab-runtime` is an SSH host label for the proxy, not the runtime endpoint. Point the ProxyCommand at the Origin-fixed CLI from Suppress the Origin header on SSH upgrades, since the same 403 applies here. On Windows Git Bash, keep local paths and `/content/...` distinct and test path handling; prefer `MSYS_NO_PATHCONV=1` if argument rewriting interferes. For directories, use SCP's recursive option only after checking source and destination; avoid unintended overwrites. On a runtime where the account requires a different SSH user, use that user instead of `root`. Proxy logs and error output may contain connection credentials: inspect them carefully and never paste them into reports.
+`root@colab-runtime` is an SSH host label for the proxy, not the runtime endpoint. If the installed CLI needs the Origin workaround, prefix each `scp` invocation with the same `PYTHONPATH` assignment so OpenSSH passes it to the proxy. On Windows Git Bash, keep local paths and `/content/...` distinct and test path handling; prefer `MSYS_NO_PATHCONV=1` if argument rewriting interferes. For directories, use SCP's recursive option only after checking source and destination; avoid unintended overwrites. On a runtime where the account requires a different SSH user, use that user instead of `root`. Proxy logs and error output may contain connection credentials: inspect them carefully and never paste them into reports.
 
 ## Recover a lost or unusable SSH key
 
@@ -104,7 +107,7 @@ This is **recovery of access**, not proof that the old key was revoked. If an ol
 - Missing or changed alias: repeat discovery and register the actual live endpoint. Do not create or replace a runtime to resolve an alias issue unless explicitly requested.
 - `no SSH public key found`: use an existing valid identity with `--identity`, or follow the key-recovery steps above. Do not inspect private-key contents.
 - HTTP 429: another SSH session may be active. A socket left behind by a client that exited clears with `--force`; a live session belongs to another client, so identify its owner and reuse or release it with authorization.
-- HTTP 403: the upgrade carried an `Origin` header, not a token permission failure; see Suppress the Origin header on SSH upgrades.
+- HTTP 403: check the active assignment, token, and account permissions. If the CLI sends Origin, compare the two upgrades in [Suppress the Origin header on SSH upgrades](#suppress-the-origin-header-on-ssh-upgrades).
 - HTTP 401: check Google CLI login, account, and access to the runtime. An unrelated application API key is not a Colab login.
 - HTTP 404: verify the live endpoint and SSH support; a different runtime or CLI/server version may behave differently.
 - Still `running`: an interactive SSH shell is expected to remain running. Continue through the same PTY, then use `exit`.
